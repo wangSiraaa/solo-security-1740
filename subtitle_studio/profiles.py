@@ -19,6 +19,9 @@ class ImportLimits:
     max_text_chars: int = 200
     max_abs_coordinate: int = 128
     max_square_side: int = 16
+    max_artists: int = 64
+    max_layers: int = 64
+    max_right_holders_per_op: int = 8
 
 
 @dataclass(frozen=True)

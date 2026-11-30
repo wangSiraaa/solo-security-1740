@@ -24,6 +24,48 @@ BUILTIN_FALLBACK_OPS: list[dict[str, Any]] = [
 ]
 
 
+BUILTIN_FALLBACK_ARTIST = "__studio_approved_fallback__"
+
+
+@dataclass
+class CellRecord:
+    value: int
+    artists: tuple[str, ...]
+    layer: str | None = None
+    op_index: int = 0
+    primitive_id: str = ""
+
+
+@dataclass
+class ProvenanceEvent:
+    sequence: int
+    op: str
+    primitive_id: str
+    layer: str | None
+    artists: tuple[str, ...]
+    x: int
+    y: int
+    w: int
+    h: int
+    before: tuple[int | None, ...]
+    after: tuple[int, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sequence": self.sequence,
+            "op": self.op,
+            "primitive_id": self.primitive_id,
+            "layer": self.layer,
+            "artists": list(self.artists),
+            "x": self.x,
+            "y": self.y,
+            "w": self.w,
+            "h": self.h,
+            "before": list(self.before),
+            "after": list(self.after),
+        }
+
+
 @dataclass
 class Meter:
     work_budget: int
@@ -69,7 +111,8 @@ class AttemptResult:
     meter: Meter
     failure_reason: str | None = None
     failure_message: str | None = None
-    stage: dict[tuple[int, int], int] = field(default_factory=dict)
+    stage: dict[tuple[int, int], CellRecord] = field(default_factory=dict)
+    provenance_events: list[ProvenanceEvent] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out = self.meter.to_dict()
@@ -80,6 +123,19 @@ class AttemptResult:
                 "failure_reason": self.failure_reason,
                 "failure_message": self.failure_message,
                 "staged_unique_cells": len(self.stage),
+                "cell_claims": [
+                    {
+                        "x": x,
+                        "y": y,
+                        "artists": list(record.artists),
+                        "layer": record.layer,
+                        "primitive_id": record.primitive_id,
+                        "op_index": record.op_index,
+                    }
+                    for (x, y), record in sorted(self.stage.items())
+                    if record.value == 1
+                ],
+                "provenance_events": [event.to_dict() for event in self.provenance_events],
             }
         )
         return out
@@ -96,6 +152,10 @@ def execute_declaration(
     policy: MachinePolicy,
     origin_x: int = 0,
     origin_y: int = 0,
+    *,
+    package: Package | None = None,
+    active_artists: tuple[str, ...] = (),
+    active_layer: str | None = None,
 ) -> AttemptResult:
     """Execute one glyph into a private stage.
 
@@ -104,7 +164,50 @@ def execute_declaration(
     """
 
     meter = Meter(work_budget=policy.work_budget, cell_budget=policy.cell_budget)
-    stage: dict[tuple[int, int], int] = {}
+    stage: dict[tuple[int, int], CellRecord] = {}
+    events: list[ProvenanceEvent] = []
+    event_sequence = 0
+
+    def rights_for(op: dict[str, Any], layer_id: str | None, inherited: tuple[str, ...]) -> tuple[str, ...]:
+        explicit = tuple(op.get("owners", ()))
+        if explicit:
+            return explicit
+        if layer_id is not None and package is not None and layer_id in package.layers:
+            return package.layers[layer_id].owners
+        return inherited
+
+    def layer_for(op: dict[str, Any], inherited: str | None) -> str | None:
+        return op.get("layer", inherited)
+
+    def record_event(
+        op_kind: str,
+        primitive_id: str,
+        layer_id: str | None,
+        artists: tuple[str, ...],
+        base_x: int,
+        base_y: int,
+        width: int,
+        height: int,
+        before: tuple[int | None, ...],
+        after: tuple[int, ...],
+    ) -> None:
+        nonlocal event_sequence
+        event_sequence += 1
+        events.append(
+            ProvenanceEvent(
+                sequence=event_sequence,
+                op=op_kind,
+                primitive_id=primitive_id,
+                layer=layer_id,
+                artists=artists,
+                x=base_x,
+                y=base_y,
+                w=width,
+                h=height,
+                before=before,
+                after=after,
+            )
+        )
 
     def run_ops(
         ops: list[dict[str, Any]],
@@ -112,32 +215,78 @@ def execute_declaration(
         oy: int,
         active: frozenset[str],
         depth: int,
+        inherited_artists: tuple[str, ...],
+        inherited_layer: str | None,
+        primitive_id: str,
     ) -> None:
+        nonlocal event_sequence
         meter.max_depth_reached = max(meter.max_depth_reached, depth)
         if depth > policy.max_ref_depth:
             raise BudgetExceeded("ref_depth", policy.max_ref_depth, depth)
 
-        for op in ops:
+        for op_index, op in enumerate(ops):
             kind = op["op"]
             meter.charge_dispatch(policy)
+            layer_id = layer_for(op, inherited_layer)
+            artists = rights_for(op, layer_id, inherited_artists)
 
-            if kind in {"block", "square"}:
+            if kind in {"block", "erase"}:
                 width = op.get("w", op.get("size", 1))
                 height = op.get("h", op.get("size", 1))
                 base_x = ox + op["x"]
                 base_y = oy + op["y"]
-                # Validate the whole block before charging/painting its cells.
-                # The visible canvas is untouched because stage is private.
+                # Validate the whole block and charge its declared cell work
+                # before touching the private stage.
                 for j in range(height):
                     for i in range(width):
                         ax = base_x + i
                         ay = base_y + j
                         if not (0 <= ax < policy.canvas_width and 0 <= ay < policy.canvas_height):
                             raise CanvasOverflow(ax, ay, policy.canvas_width, policy.canvas_height)
+                before: list[int | None] = []
+                after: list[int] = []
                 for j in range(height):
                     for i in range(width):
+                        coordinate = (base_x + i, base_y + j)
+                        before.append(stage[coordinate].value if coordinate in stage else None)
                         meter.charge_cell(policy)
-                        stage[(base_x + i, base_y + j)] = 1
+                target_value = 0 if kind == "erase" else 1
+                for j in range(height):
+                    for i in range(width):
+                        coordinate = (base_x + i, base_y + j)
+                        if kind == "erase":
+                            stage[coordinate] = CellRecord(
+                                value=0,
+                                artists=artists,
+                                layer=layer_id,
+                                op_index=op_index,
+                                primitive_id=primitive_id,
+                            )
+                            after.append(0)
+                        elif coordinate not in stage or stage[coordinate].value == 0:
+                            # 添墨只填空格：已经有墨的格保留原笔和原归属。
+                            stage[coordinate] = CellRecord(
+                                value=1,
+                                artists=artists,
+                                layer=layer_id,
+                                op_index=op_index,
+                                primitive_id=primitive_id,
+                            )
+                            after.append(1)
+                        else:
+                            after.append(1)
+                record_event(
+                    kind,
+                    primitive_id,
+                    layer_id,
+                    artists,
+                    base_x,
+                    base_y,
+                    width,
+                    height,
+                    tuple(before),
+                    tuple(after),
+                )
 
             elif kind == "ref":
                 ref = op["ref"]
@@ -153,6 +302,9 @@ def execute_declaration(
                     oy + op["y"],
                     next_active,
                     depth + 1,
+                    artists,
+                    layer_id,
+                    ref,
                 )
 
             else:  # branch
@@ -164,11 +316,20 @@ def execute_declaration(
                         break
                 if selected is None:  # parser inserts implicit otherwise
                     continue
-                run_ops(selected["ops"], ox, oy, active, depth)
+                run_ops(
+                    selected["ops"],
+                    ox,
+                    oy,
+                    active,
+                    depth,
+                    inherited_artists,
+                    inherited_layer,
+                    primitive_id,
+                )
 
     try:
-        run_ops(root_ops, origin_x, origin_y, frozenset({root_id}), 1)
-        return AttemptResult(True, root_id, meter, stage=stage)
+        run_ops(root_ops, origin_x, origin_y, frozenset({root_id}), 1, active_artists, active_layer, root_id)
+        return AttemptResult(True, root_id, meter, stage=stage, provenance_events=events)
     except GlyphRenderError as exc:
         reason = type(exc).__name__
         return AttemptResult(
@@ -178,6 +339,7 @@ def execute_declaration(
             failure_reason=reason,
             failure_message=str(exc),
             stage={},  # explicitly discard any partial stage
+            provenance_events=[],
         )
 
 
@@ -230,6 +392,9 @@ class LayoutEngine:
         context: ConditionContext,
         x: int,
         y: int,
+        *,
+        active_artists: tuple[str, ...] = (),
+        active_layer: str | None = None,
     ) -> AttemptResult:
         ops = self.package.primitives[spec.root]
         return execute_declaration(
@@ -240,6 +405,9 @@ class LayoutEngine:
             self.policy,
             x,
             y,
+            package=self.package,
+            active_artists=active_artists,
+            active_layer=active_layer,
         )
 
     def _builtin_spec(self) -> GlyphSpec:
@@ -252,6 +420,11 @@ class LayoutEngine:
             if self.admission.fallback_admitted:
                 return spec, "package_classic_fallback"
         return self._builtin_spec(), "studio_builtin_fallback"
+
+    def _fallback_rights(self, kind: str) -> tuple[str, ...]:
+        if kind == "studio_builtin_fallback" or kind == "studio_builtin_fallback_after_package_failure":
+            return (BUILTIN_FALLBACK_ARTIST,)
+        return self.package.fallback_rights or (BUILTIN_FALLBACK_ARTIST,)
 
     def _ink_width(self, char: str) -> int:
         glyph = self.package.glyphs.get(char)
@@ -273,6 +446,8 @@ class LayoutEngine:
         canvas = VirtualCanvas(self.policy.canvas_width, self.policy.canvas_height)
         context = ConditionContext(profile)
         results: list[GlyphResult] = []
+        cell_claims: dict[tuple[int, int], CellRecord] = {}
+        provenance_events: list[ProvenanceEvent] = []
         x = 0
         y = 0
         line_height = profile.line_height or self.policy.line_height
@@ -326,7 +501,13 @@ class LayoutEngine:
                         else ["missing_glyph"]
                     ),
                 }
-                final_attempt = self._execute_spec(fallback_spec, context, x, y)
+                final_attempt = self._execute_spec(
+                    fallback_spec,
+                    context,
+                    x,
+                    y,
+                    active_artists=self._fallback_rights(fallback_kind),
+                )
                 if not final_attempt.ok:
                     builtin = self._builtin_spec()
                     final_attempt = execute_declaration(
@@ -337,6 +518,8 @@ class LayoutEngine:
                         self.policy,
                         x,
                         y,
+                        package=self.package,
+                        active_artists=(BUILTIN_FALLBACK_ARTIST,),
                     )
                     fallback_kind = "studio_builtin_fallback_after_package_failure"
                 rendered_char = fallback_spec.char
@@ -357,7 +540,13 @@ class LayoutEngine:
 
                 if final_attempt is None or not final_attempt.ok:
                     fallback_spec, fallback_kind = self._approved_fallback_spec()
-                    fallback_attempt = self._execute_spec(fallback_spec, context, x, y)
+                    fallback_attempt = self._execute_spec(
+                        fallback_spec,
+                        context,
+                        x,
+                        y,
+                        active_artists=self._fallback_rights(fallback_kind),
+                    )
                     if fallback_attempt.ok:
                         final_attempt = fallback_attempt
                         rendered_char = fallback_spec.char
@@ -384,8 +573,15 @@ class LayoutEngine:
                 raise ValueError(f"unknown layout mode {profile.mode}")
 
             assert final_attempt is not None and final_attempt.ok
-            for (px, py), value in final_attempt.stage.items():
-                canvas.paint(px, py, value)
+            for event in final_attempt.provenance_events:
+                event.sequence = len(provenance_events) + 1
+                provenance_events.append(event)
+            for (px, py), record in final_attempt.stage.items():
+                canvas.paint(px, py, record.value)
+                if record.value == 1:
+                    cell_claims[(px, py)] = record
+                else:
+                    cell_claims.pop((px, py), None)
 
             results.append(
                 GlyphResult(
@@ -405,6 +601,27 @@ class LayoutEngine:
             x += advance
 
         any_substitution = any(r.outcome != "committed" for r in results)
+        final_cell_claims = [
+            {
+                "x": x,
+                "y": y,
+                "artists": list(record.artists),
+                "layer": record.layer,
+                "primitive_id": record.primitive_id,
+                "op_index": record.op_index,
+            }
+            for (x, y), record in sorted(cell_claims.items())
+        ]
+        artist_cell_counts: dict[str, int] = {}
+        artist_shares: dict[str, float] = {}
+        for record in cell_claims.values():
+            for artist in record.artists:
+                artist_cell_counts[artist] = artist_cell_counts.get(artist, 0) + 1
+        # A shared cell is a full attribution point for every rights holder,
+        # so shares can total more than 1 when one stroke has several owners.
+        for artist, count in artist_cell_counts.items():
+            artist_shares[artist] = count / len(cell_claims) if cell_claims else 0.0
+
         if profile.mode == "classic" and not any_substitution:
             promise = "whole_line_install_time_guaranteed"
         elif not any_substitution:
@@ -428,6 +645,16 @@ class LayoutEngine:
             },
             "condition_decisions": context.decision_records(),
             "glyph_results": [r.to_dict() for r in results],
+            "cell_claims": final_cell_claims,
+            "rights_holders": sorted(artist_cell_counts),
+            "artist_usage": {
+                artist: {
+                    "ink_cells": artist_cell_counts[artist],
+                    "share": artist_shares[artist],
+                }
+                for artist in sorted(artist_cell_counts)
+            },
+            "provenance_events": [event.to_dict() for event in provenance_events],
             "canvas": {
                 "width": canvas.width,
                 "height": canvas.height,

@@ -145,6 +145,36 @@ python3 -m subtitle_studio --store /tmp/sub cut-classic fangyuan /tmp/fangyuan-c
 python3 -m subtitle_studio --store /tmp/sub import /tmp/fangyuan-classic.json
 ```
 
+## 分层权属、合同与署名页样
+
+包可以在声明数据中直接携带画师和图层资料；执行时不看最终黑白矩阵“猜”作者，
+而是按实际成功的最后一笔记录每个格的权利人。
+
+- `artists`：画师 ID 到名称/元数据；同一笔可给多个 ID，表示一格有多位权利人。
+- `layers`：图层 ID 到权利人列表。
+- `square/block/ref` 可用 `layer` 选择图层，也可用 `owners`/`artists` 直接指定。
+- `erase/white/clear` 是覆白操作，会计量、检查边界，并把旧墨和旧归属一起擦去；
+  随后重画的格由新笔画的权利人登记。普通添墨只写空格，已经有墨的格保留原笔和
+  原归属。
+- lock 结果包含：
+  - `cell_claims`：成稿每个墨格的最终权利人、图层、图元和操作序号；
+  - `provenance_events`：墨/白操作序列及操作前状态，可审计“先擦后画”；
+  - `artist_usage`：每位留墨者的墨格数和份额。
+
+```python
+studio.register_contract("jia", "joint-magazine", "cn", page_quota=2)
+studio.register_contract("yi", "joint-magazine", "cn", page_quota=1)
+
+check = studio.check_page_rights(lock_id, publication_id="joint-magazine", region="cn")
+proof = studio.sign_page_proof(lock_id, publication_id="joint-magazine", region="cn")
+```
+
+签页时，lock 中所有留墨者都必须在该刊物/地区有有效合同且仍有页额。同一 lock、
+刊物和地区重复领取签过名的页样会幂等返回原 proof，不重复消耗版额；但如果许可被
+撤回，联合页会被压下。只含其他画师墨格的页面不受这次撤回影响。黑白矩阵相同但包
+哈希/权属不同的 lock 会生成不同 proof，视为另一次用版。画师可用
+`artist_account(artist_id)` 只查看自己的用版点数、墨格、份额和剩余页额。
+
 ## 声明式包格式
 
 包是 UTF-8 JSON，没有 `eval`、脚本字段、插件路径或系统字体名。完整示例见
@@ -182,16 +212,19 @@ python3 -m subtitle_studio --store /tmp/sub import /tmp/fangyuan-classic.json
 }
 ```
 
-允许的图元操作只有三类：
+允许的图元操作只有四类：
 
 1. **方块**
    - `{"op":"square","x":0,"y":0}`：一个格；
    - `{"op":"square","x":0,"y":0,"size":2}`：`2×2` 方块；
    - 也接受 `block/rect` 与 `"w"/"h"`。
-2. **引用图元**
+2. **覆白**
+   - `{"op":"erase","x":1,"y":0}`：擦去一个格及其权属；
+   - 也接受 `white/clear`，尺寸字段与方块相同。
+3. **引用图元**
    - `{"op":"ref","ref":"dot","x":1,"y":2}`；
    - 同一图元被引用 N 次就会计量/绘制 N 次。
-3. **条件分支**
+4. **条件分支**
    - 谓词可用 `font_size_gte`、`font_size_lte`、`line_width_gte`、
      `line_width_lte`；
    - 别名包括 `min_font_size`、`max_font_size`、`max_line_width`、`width` 等；

@@ -145,6 +145,57 @@ def cmd_canvas(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_contract(args: argparse.Namespace) -> int:
+    studio = _studio(args)
+    if args.action == "register":
+        result = studio.register_contract(
+            args.artist,
+            args.publication,
+            args.region,
+            args.quota,
+            contract_id=args.contract_id,
+            signed_by=args.signed_by,
+        )
+    elif args.action == "revoke":
+        result = studio.revoke_license(args.artist, args.publication, args.region)
+    else:
+        result = {"contracts": studio.list_contracts()}
+    _print_json(result)
+    return 0
+
+
+def cmd_rights(args: argparse.Namespace) -> int:
+    studio = _studio(args)
+    result = studio.check_page_rights(
+        args.lock_id,
+        publication_id=args.publication,
+        region=args.region,
+    )
+    _print_json(result)
+    return 0
+
+
+def cmd_proof(args: argparse.Namespace) -> int:
+    studio = _studio(args)
+    if args.action == "sign":
+        result = studio.sign_page_proof(
+            args.lock_id,
+            publication_id=args.publication,
+            region=args.region,
+            proof_id=args.proof_id,
+        )
+    else:
+        result = studio.get_signed_proof(args.proof_id)
+    _print_json(result)
+    return 0 if result.get("status") != "withheld" else 3
+
+
+def cmd_artist_account(args: argparse.Namespace) -> int:
+    studio = _studio(args)
+    _print_json(studio.artist_account(args.artist))
+    return 0
+
+
 def cmd_cut_classic(args: argparse.Namespace) -> int:
     studio = _studio(args)
     chars = list(args.chars) if args.chars else None
@@ -168,7 +219,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_selftest(args: argparse.Namespace) -> int:
     from .acceptance import run_acceptance
 
-    result = run_acceptance(verbose=not args.quiet)
+    result = run_acceptance(verbose=not args.quiet and args.format != "json")
     if args.format == "json":
         _print_json(result)
     return 0 if result["ok"] else 1
@@ -240,6 +291,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_cut.add_argument("--chars", nargs="*", help="optional explicit admitted chars")
     p_cut.add_argument("--format", choices=["text", "json"], default="text")
     p_cut.set_defaults(func=cmd_cut_classic)
+
+    p_contract = add_parser("contract", help="register, revoke, or list artist contracts")
+    contract_sub = p_contract.add_subparsers(dest="action", required=True)
+    c_register = contract_sub.add_parser("register")
+    c_register.add_argument("artist")
+    c_register.add_argument("publication")
+    c_register.add_argument("region")
+    c_register.add_argument("quota", type=int)
+    c_register.add_argument("--contract-id")
+    c_register.add_argument("--signed-by")
+    c_register.add_argument("--format", choices=["text", "json"], default="json")
+    c_register.set_defaults(func=cmd_contract)
+    c_revoke = contract_sub.add_parser("revoke")
+    c_revoke.add_argument("artist")
+    c_revoke.add_argument("publication")
+    c_revoke.add_argument("region")
+    c_revoke.add_argument("--format", choices=["text", "json"], default="json")
+    c_revoke.set_defaults(func=cmd_contract)
+    c_list = contract_sub.add_parser("list")
+    c_list.add_argument("--format", choices=["text", "json"], default="json")
+    c_list.set_defaults(func=cmd_contract)
+
+    p_rights = add_parser("rights", help="check contracts for every ink holder on a lock")
+    p_rights.add_argument("lock_id")
+    p_rights.add_argument("--publication", required=True)
+    p_rights.add_argument("--region", required=True)
+    p_rights.add_argument("--format", choices=["text", "json"], default="json")
+    p_rights.set_defaults(func=cmd_rights)
+
+    p_proof = add_parser("proof", help="sign or read a signed page proof")
+    proof_sub = p_proof.add_subparsers(dest="action", required=True)
+    p_sign = proof_sub.add_parser("sign")
+    p_sign.add_argument("lock_id")
+    p_sign.add_argument("--publication", required=True)
+    p_sign.add_argument("--region", required=True)
+    p_sign.add_argument("--proof-id")
+    p_sign.add_argument("--format", choices=["text", "json"], default="json")
+    p_sign.set_defaults(func=cmd_proof)
+    p_get = proof_sub.add_parser("get")
+    p_get.add_argument("proof_id")
+    p_get.add_argument("--format", choices=["text", "json"], default="json")
+    p_get.set_defaults(func=cmd_proof)
+
+    p_account = add_parser("artist-account", help="show one artist's private plate-use account")
+    p_account.add_argument("artist")
+    p_account.add_argument("--format", choices=["text", "json"], default="json")
+    p_account.set_defaults(func=cmd_artist_account)
 
     p_serve = add_parser("serve", help="run local JSON HTTP API")
     p_serve.add_argument("--host", default="127.0.0.1")

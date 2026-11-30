@@ -56,6 +56,46 @@ def _duplicate_condition_package() -> dict[str, Any]:
     }
 
 
+def _layered_joint_package(erasing: bool = False) -> dict[str, Any]:
+    yi_primitive = "yi_replace" if erasing else "yi_append"
+    yi_ops = (
+        [
+            {"op": "erase", "x": 1, "y": 0},
+            {"op": "square", "x": 1, "y": 0},
+            {"op": "square", "x": 2, "y": 0},
+        ]
+        if erasing
+        else [
+            {"op": "square", "x": 1, "y": 0},
+            {"op": "square", "x": 2, "y": 0},
+        ]
+    )
+    return {
+        "id": "joint-dots-erased" if erasing else "joint-dots",
+        "artists": {"jia": {"name": "甲"}, "yi": {"name": "乙"}},
+        "layers": {
+            "jia-layer": {"owners": ["jia"]},
+            "yi-layer": {"owners": ["yi"]},
+        },
+        "glyphs": {
+            "三": "joint",
+            "甲": "jia_only",
+        },
+        "primitives": {
+            "jia_dots": [
+                {"op": "square", "x": 0, "y": 0},
+                {"op": "square", "x": 1, "y": 0},
+            ],
+            yi_primitive: yi_ops,
+            "joint": [
+                {"op": "ref", "ref": "jia_dots", "layer": "jia-layer"},
+                {"op": "ref", "ref": yi_primitive, "layer": "yi-layer"},
+            ],
+            "jia_only": [{"op": "ref", "ref": "jia_dots", "layer": "jia-layer"}],
+        },
+    }
+
+
 def run_acceptance(verbose: bool = True) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
@@ -191,6 +231,58 @@ def run_acceptance(verbose: bool = True) -> dict[str, Any]:
         classic = studio.promised_chars("fangyuan", mode="classic")
         assert "梦" not in classic["promised_chars"]
         _step(checks, "live_preserves_actually_cheap_conditional_glyph", {})
+
+        # 7. Layered manuscripts attribute the final visible stroke, not merely
+        # the identical black/white matrix.
+        studio.import_dict(_layered_joint_package())
+        joint_lock = studio.lock_layout("三", package_id="joint-dots", line_width=8)
+        claims = {(cell["x"], cell["y"]): cell["artists"] for cell in joint_lock["cell_claims"]}
+        assert joint_lock["canvas"]["matrix"][0][:3] == [1, 1, 1]
+        assert claims[(0, 0)] == ["jia"]
+        assert claims[(1, 0)] == ["jia"]
+        assert claims[(2, 0)] == ["yi"]
+        _step(checks, "layered_ink_attributes_final_visible_cells", {"claims": joint_lock["cell_claims"]})
+
+        erased = studio.import_dict(_layered_joint_package(erasing=True))
+        erased_lock = studio.lock_layout("三", package_id=erased["package_id"], line_width=8)
+        erased_claims = {(cell["x"], cell["y"]): cell["artists"] for cell in erased_lock["cell_claims"]}
+        assert erased_lock["canvas"]["matrix"] == joint_lock["canvas"]["matrix"]
+        assert erased_claims[(1, 0)] == ["yi"]
+        assert any(
+            event["op"] == "erase" and event["before"] == [1] and event["after"] == [0]
+            for event in erased_lock["provenance_events"]
+        )
+        _step(checks, "white_erase_replaces_owner_with_final_stroke", {"cell_1_owners": erased_claims[(1, 0)]})
+
+        # 8. Every rights holder must have an active regional page contract
+        # before the print shop can receive a signed page proof.
+        publication = "joint-magazine"
+        region = "cn"
+        studio.register_contract("jia", publication, region, 2)
+        studio.register_contract("yi", publication, region, 1)
+        proof = studio.sign_page_proof(joint_lock["lock_id"], publication_id=publication, region=region)
+        assert proof["status"] == "signed"
+        assert studio.get_signed_proof(proof["proof_id"])["signature"]
+        repeated = studio.sign_page_proof(joint_lock["lock_id"], publication_id=publication, region=region)
+        assert repeated["proof_id"] == proof["proof_id"]
+        _step(checks, "signed_page_proof_requires_and_records_all_artists", {"proof_id": proof["proof_id"]})
+
+        studio.revoke_license("yi", publication, region)
+        withheld = studio.sign_page_proof(joint_lock["lock_id"], publication_id=publication, region=region)
+        assert withheld["status"] == "withheld"
+        solo_lock = studio.lock_layout("甲", package_id="joint-dots", line_width=8)
+        solo_proof = studio.sign_page_proof(solo_lock["lock_id"], publication_id=publication, region=region)
+        assert solo_proof["status"] == "signed"
+        jia_account = studio.artist_account("jia")
+        yi_account = studio.artist_account("yi")
+        assert jia_account["plate_uses"] == 2
+        assert yi_account["plate_uses"] == 1
+        assert all(item["artist_id"] == "yi" for item in yi_account["remaining_quotas"])
+        _step(
+            checks,
+            "revocation_withholds_joint_page_but_not_solo_page",
+            {"jia_plate_uses": jia_account["plate_uses"], "yi_plate_uses": yi_account["plate_uses"]},
+        )
 
     return {"ok": True, "checks": checks}
 

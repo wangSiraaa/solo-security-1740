@@ -12,6 +12,20 @@ from .profiles import ImportLimits
 
 
 @dataclass(frozen=True)
+class Artist:
+    artist_id: str
+    name: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class LayerSpec:
+    layer_id: str
+    owners: tuple[str, ...]
+    name: str | None = None
+
+
+@dataclass(frozen=True)
 class GlyphSpec:
     char: str
     root: str
@@ -28,11 +42,31 @@ class Package:
     glyphs: dict[str, GlyphSpec]
     primitives: dict[str, list[dict[str, Any]]]
     fallback_char: str | None
+    artists: dict[str, Artist] = field(default_factory=dict)
+    layers: dict[str, LayerSpec] = field(default_factory=dict)
+    fallback_rights: tuple[str, ...] = field(default_factory=tuple)
     limits: ImportLimits = field(default_factory=ImportLimits)
 
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _owner_ids(value: Any, path: str, limits: ImportLimits) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, list):
+        values = value
+    else:
+        raise PackageFormatError(f"{path}: rights holders must be an id or list of ids")
+    if len(values) > limits.max_right_holders_per_op:
+        raise PackageQuotaError(f"{path}: too many rights holders on one operation")
+    owners: list[str] = []
+    for item in values:
+        owners.append(_check_id(item, path, limits))
+    return tuple(owners)
 
 
 def _depth(value: Any) -> int:
@@ -58,7 +92,7 @@ def _check_id(value: Any, path: str, limits: ImportLimits) -> str:
     return value
 
 
-def _parse_block(op: dict[str, Any], path: str, limits: ImportLimits) -> dict[str, Any]:
+def _parse_block(op: dict[str, Any], path: str, limits: ImportLimits, *, erase: bool = False) -> dict[str, Any]:
     x = op.get("x", 0)
     y = op.get("y", 0)
     if not _is_int(x) or not _is_int(y):
@@ -79,7 +113,14 @@ def _parse_block(op: dict[str, Any], path: str, limits: ImportLimits) -> dict[st
             raise PackageFormatError(f"{path}: block w/h must be positive integers")
         if w > limits.max_square_side or h > limits.max_square_side:
             raise PackageQuotaError(f"{path}: block dimensions exceed import quota")
-    return {"op": "block", "x": x, "y": y, "w": w, "h": h}
+    parsed = {"op": "erase" if erase else "block", "x": x, "y": y, "w": w, "h": h}
+    owners = _owner_ids(op.get("artists", op.get("owners", op.get("artist", op.get("owner")))), f"{path}.owners", limits)
+    if owners:
+        parsed["owners"] = list(owners)
+    layer = op.get("layer")
+    if layer is not None:
+        parsed["layer"] = _check_id(layer, f"{path}.layer", limits)
+    return parsed
 
 
 def _parse_ref(op: dict[str, Any], path: str, limits: ImportLimits) -> dict[str, Any]:
@@ -93,7 +134,14 @@ def _parse_ref(op: dict[str, Any], path: str, limits: ImportLimits) -> dict[str,
         raise PackageFormatError(f"{path}: ref x/y must be integers")
     if abs(x) > limits.max_abs_coordinate or abs(y) > limits.max_abs_coordinate:
         raise PackageQuotaError(f"{path}: ref translation exceeds import quota")
-    return {"op": "ref", "ref": ref, "x": x, "y": y}
+    parsed = {"op": "ref", "ref": ref, "x": x, "y": y}
+    owners = _owner_ids(op.get("artists", op.get("owners", op.get("artist", op.get("owner")))), f"{path}.owners", limits)
+    if owners:
+        parsed["owners"] = list(owners)
+    layer = op.get("layer")
+    if layer is not None:
+        parsed["layer"] = _check_id(layer, f"{path}.layer", limits)
+    return parsed
 
 
 def _parse_ops(raw_ops: Any, primitive_id: str, limits: ImportLimits) -> list[dict[str, Any]]:
@@ -176,6 +224,8 @@ def _parse_op(op: Any, path: str, limits: ImportLimits) -> dict[str, Any]:
 
     if kind in {"square", "block", "cell", "draw", "draw_square", "rect", "rectangle", "fill"}:
         return _parse_block(op, path, limits)
+    if kind in {"erase", "white", "clear", "blank", "cover_white"}:
+        return _parse_block(op, path, limits, erase=True)
     if kind in {"ref", "use", "include", "reference"}:
         return _parse_ref(op, path, limits)
     if kind in {"branch", "if", "choose", "condition", "switch"}:
@@ -215,6 +265,104 @@ def parse_package_data(raw: Any, *, source_bytes: int | None = None, limits: Imp
     if _depth(raw) > limits.max_json_depth:
         raise PackageQuotaError(f"JSON nesting exceeds {limits.max_json_depth}")
 
+    def _parse_rights_metadata(raw: dict[str, Any]) -> tuple[dict[str, Artist], dict[str, LayerSpec], tuple[str, ...]]:
+        artists: dict[str, Artist] = {}
+        layers: dict[str, LayerSpec] = {}
+
+        raw_artists = raw.get("artists", raw.get("rights_holders", {}))
+        if raw_artists is None:
+            raw_artists = {}
+        if isinstance(raw_artists, list):
+            normalized_artists: dict[str, Any] = {}
+            for item in raw_artists:
+                if isinstance(item, str):
+                    normalized_artists[item] = item
+                elif isinstance(item, dict):
+                    artist_id = item.get("id", item.get("artist_id"))
+                    if not isinstance(artist_id, str):
+                        raise PackageFormatError("artist objects in a list must include an id")
+                    normalized_artists[artist_id] = item
+                else:
+                    raise PackageFormatError("artist list entries must be strings or objects")
+            raw_artists = normalized_artists
+        if not isinstance(raw_artists, dict):
+            raise PackageFormatError("'artists' must be an object or list")
+        if len(raw_artists) > limits.max_artists:
+            raise PackageQuotaError("too many artists")
+        for artist_id, raw_artist in raw_artists.items():
+            aid = _check_id(artist_id, "artists key", limits)
+            if isinstance(raw_artist, str):
+                artists[aid] = Artist(aid, raw_artist)
+            elif isinstance(raw_artist, dict):
+                name = raw_artist.get("name", aid)
+                if not isinstance(name, str):
+                    raise PackageFormatError(f"artist {aid!r}.name must be a string")
+                metadata = {
+                    key: value
+                    for key, value in raw_artist.items()
+                    if key not in {"id", "artist_id", "name"}
+                }
+                artists[aid] = Artist(aid, name, metadata)
+            else:
+                raise PackageFormatError(f"artist {aid!r} must be a name string or object")
+
+        raw_layers = raw.get("layers", {})
+        if raw_layers is None:
+            raw_layers = {}
+        if isinstance(raw_layers, list):
+            normalized_layers: dict[str, Any] = {}
+            for item in raw_layers:
+                if isinstance(item, str):
+                    normalized_layers[item] = {}
+                elif isinstance(item, dict):
+                    layer_id = item.get("id", item.get("layer_id", item.get("layer")))
+                    if not isinstance(layer_id, str):
+                        raise PackageFormatError("layer objects in a list must include an id")
+                    normalized_layers[layer_id] = item
+                else:
+                    raise PackageFormatError("layer list entries must be strings or objects")
+            raw_layers = normalized_layers
+        if not isinstance(raw_layers, dict):
+            raise PackageFormatError("'layers' must be an object or list")
+        if len(raw_layers) > limits.max_layers:
+            raise PackageQuotaError("too many layers")
+        for layer_id, raw_layer in raw_layers.items():
+            lid = _check_id(layer_id, "layers key", limits)
+            if isinstance(raw_layer, str):
+                owners = _owner_ids(raw_layer, f"layers.{lid}.owners", limits)
+                name = None
+            elif isinstance(raw_layer, list):
+                owners = _owner_ids(raw_layer, f"layers.{lid}.owners", limits)
+                name = None
+            elif isinstance(raw_layer, dict):
+                owners = _owner_ids(
+                    raw_layer.get("artists", raw_layer.get("owners", raw_layer.get("artist", raw_layer.get("owner")))),
+                    f"layers.{lid}.owners",
+                    limits,
+                )
+                name_value = raw_layer.get("name")
+                name = name_value if isinstance(name_value, str) else None
+            else:
+                raise PackageFormatError(f"layer {lid!r} must be an owner id, list, or object")
+            if not owners:
+                raise PackageFormatError(f"layer {lid!r} must name at least one rights holder")
+            unknown = sorted(set(owners) - set(artists))
+            if unknown:
+                raise PackageFormatError(f"layer {lid!r} references unknown artist(s): {', '.join(unknown)}")
+            layers[lid] = LayerSpec(lid, owners, name)
+
+        fallback_rights = _owner_ids(
+            raw.get("fallback_artists", raw.get("fallback_owners")),
+            "fallback_artists",
+            limits,
+        )
+        unknown_fallback = sorted(set(fallback_rights) - set(artists))
+        if unknown_fallback:
+            raise PackageFormatError(f"fallback rights reference unknown artist(s): {', '.join(unknown_fallback)}")
+        return artists, layers, fallback_rights
+
+    artists, layers, fallback_rights = _parse_rights_metadata(raw)
+
     raw_primitives = raw.get("primitives", {})
     raw_glyphs = raw.get("glyphs", {})
     if not isinstance(raw_primitives, dict) or not isinstance(raw_glyphs, dict):
@@ -239,11 +387,34 @@ def parse_package_data(raw: Any, *, source_bytes: int | None = None, limits: Imp
         pid = _check_id(primitive_id, "primitives key", limits)
         if isinstance(raw_primitive, list):
             raw_ops = raw_primitive
+            primitive_owners: tuple[str, ...] = ()
+            primitive_layer = None
         elif isinstance(raw_primitive, dict) and isinstance(raw_primitive.get("ops"), list):
             raw_ops = raw_primitive["ops"]
+            primitive_owners = _owner_ids(
+                raw_primitive.get("artists", raw_primitive.get("owners", raw_primitive.get("artist", raw_primitive.get("owner")))),
+                f"primitive {pid!r}.owners",
+                limits,
+            )
+            primitive_layer = raw_primitive.get("layer")
+            if primitive_layer is not None:
+                primitive_layer = _check_id(primitive_layer, f"primitive {pid!r}.layer", limits)
         else:
             raise PackageFormatError(f"primitive {pid!r} must be an ops list or {{'ops': [...]}}")
         ops = _parse_ops(raw_ops, pid, limits)
+        def apply_primitive_defaults(items: list[dict[str, Any]]) -> None:
+            for item in items:
+                if item["op"] == "branch":
+                    for case in item["cases"]:
+                        apply_primitive_defaults(case["ops"])
+                else:
+                    if primitive_owners:
+                        item.setdefault("owners", list(primitive_owners))
+                    if primitive_layer is not None:
+                        item.setdefault("layer", primitive_layer)
+
+        if primitive_owners or primitive_layer is not None:
+            apply_primitive_defaults(ops)
         total_ops += count_ops(ops)
         if total_ops > limits.max_ops:
             raise PackageQuotaError(f"package exceeds {limits.max_ops} operations")
@@ -301,6 +472,23 @@ def parse_package_data(raw: Any, *, source_bytes: int | None = None, limits: Imp
             if ref not in primitives:
                 raise UnknownPrimitiveError(f"primitive {pid!r} references missing primitive {ref!r}")
 
+    def _validate_rights(ops: list[dict[str, Any]], path: str) -> None:
+        for index, op in enumerate(ops):
+            op_path = f"{path}[{index}]"
+            owners = op.get("owners", ())
+            unknown_owners = sorted(set(owners) - set(artists))
+            if unknown_owners:
+                raise PackageFormatError(f"{op_path} references unknown artist(s): {', '.join(unknown_owners)}")
+            layer_id = op.get("layer")
+            if layer_id is not None and layer_id not in layers:
+                raise PackageFormatError(f"{op_path} references unknown layer {layer_id!r}")
+            if op["op"] == "branch":
+                for case_index, case in enumerate(op["cases"]):
+                    _validate_rights(case["ops"], f"{op_path}.cases[{case_index}].ops")
+
+    for pid, ops in primitives.items():
+        _validate_rights(ops, f"primitive {pid!r}.ops")
+
     fallback_char = raw.get("fallback")
     if fallback_char is not None:
         if not isinstance(fallback_char, str) or fallback_char not in glyphs:
@@ -318,6 +506,9 @@ def parse_package_data(raw: Any, *, source_bytes: int | None = None, limits: Imp
         glyphs=glyphs,
         primitives=primitives,
         fallback_char=fallback_char,
+        artists=artists,
+        layers=layers,
+        fallback_rights=fallback_rights,
         limits=limits,
     )
 

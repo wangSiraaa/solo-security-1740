@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .errors import StaleAdmissionError, StudioError
+from .errors import LicenseError, StaleAdmissionError, StudioError
 from .studio import FontStudio
 
 
@@ -56,6 +56,11 @@ def make_handler(studio: FontStudio) -> type[BaseHTTPRequestHandler]:
                             "POST /api/layouts/lock",
                             "GET /api/locks/<id>",
                             "GET /api/locks/<id>/canvas",
+                            "POST /api/contracts",
+                            "POST /api/locks/<id>/rights/check",
+                            "POST /api/locks/<id>/proofs/sign",
+                            "GET /api/proofs/<id>",
+                            "GET /api/artists/<id>/account",
                         ],
                     })
                     return
@@ -82,6 +87,12 @@ def make_handler(studio: FontStudio) -> type[BaseHTTPRequestHandler]:
                     readback = studio.read_canvas(parts[2])
                     self._json(200, readback.to_dict())
                     return
+                if len(parts) == 4 and parts[:2] == ["api", "artists"] and parts[3] == "account":
+                    self._json(200, studio.artist_account(parts[2]))
+                    return
+                if len(parts) == 3 and parts[:2] == ["api", "proofs"]:
+                    self._json(200, studio.get_signed_proof(parts[2]))
+                    return
                 if len(parts) == 3 and parts[:2] == ["api", "locks"]:
                     self._json(200, studio.get_lock(parts[2]))
                     return
@@ -95,6 +106,7 @@ def make_handler(studio: FontStudio) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path.strip("/")
+            parts = path.split("/")
             try:
                 if path == "api/packages/import":
                     raw = self._read_json(studio.limits.max_package_bytes)
@@ -119,9 +131,44 @@ def make_handler(studio: FontStudio) -> type[BaseHTTPRequestHandler]:
                     )
                     self._json(201, lock)
                     return
+                if path == "api/contracts":
+                    body = self._read_json(64_000)
+                    result = studio.register_contract(
+                        body["artist_id"],
+                        body["publication_id"],
+                        body["region"],
+                        int(body["page_quota"]),
+                        contract_id=body.get("contract_id"),
+                        signed_by=body.get("signed_by"),
+                        active=bool(body.get("active", True)),
+                        metadata=body.get("metadata"),
+                    )
+                    self._json(201, result)
+                    return
+                if len(parts) == 5 and parts[:2] == ["api", "locks"] and parts[3:] == ["rights", "check"]:
+                    body = self._read_json(64_000)
+                    result = studio.check_page_rights(
+                        parts[2],
+                        publication_id=body["publication_id"],
+                        region=body["region"],
+                    )
+                    self._json(200, result)
+                    return
+                if len(parts) == 5 and parts[:2] == ["api", "locks"] and parts[3:] == ["proofs", "sign"]:
+                    body = self._read_json(64_000)
+                    result = studio.sign_page_proof(
+                        parts[2],
+                        publication_id=body["publication_id"],
+                        region=body["region"],
+                        proof_id=body.get("proof_id"),
+                    )
+                    self._json(201 if result.get("status") == "signed" else 403, result)
+                    return
                 self._json(404, {"error": "not_found", "path": self.path})
             except StaleAdmissionError as exc:
                 self._json(409, {"valid": False, "error": "stale_admission", "message": str(exc)})
+            except LicenseError as exc:
+                self._json(403, {"error": type(exc).__name__, "message": str(exc)})
             except (StudioError, KeyError, ValueError, json.JSONDecodeError) as exc:
                 self._json(400, {"error": type(exc).__name__, "message": str(exc)})
 

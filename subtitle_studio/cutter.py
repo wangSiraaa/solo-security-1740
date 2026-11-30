@@ -65,6 +65,18 @@ def make_classic_cut(
         "version": package.version,
         "fallback": fallback_char,
         "source_package_hash": package.content_hash,
+        "artists": {
+            artist_id: {"name": artist.name, **artist.metadata}
+            for artist_id, artist in package.artists.items()
+        },
+        "layers": {
+            layer_id: {
+                "name": layer.name,
+                "owners": list(layer.owners),
+            }
+            for layer_id, layer in package.layers.items()
+        },
+        "fallback_artists": list(package.fallback_rights),
         "glyphs": glyphs,
         "primitives": primitives,
     }

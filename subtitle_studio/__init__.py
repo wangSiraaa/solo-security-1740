@@ -8,8 +8,10 @@ from .errors import (
     PackageQuotaError,
     StaleAdmissionError,
     StudioError,
+    LicenseError,
 )
 from .studio import FontStudio
+from .engine import BUILTIN_FALLBACK_ARTIST
 
 # Descriptive aliases for integrators looking for an importer/compositor.
 FontImporter = FontStudio
@@ -22,10 +24,12 @@ __all__ = [
     "SubtitleCompositor",
     "LayoutProfile",
     "MachinePolicy",
+    "BUILTIN_FALLBACK_ARTIST",
     "StudioError",
     "PackageFormatError",
     "PackageQuotaError",
     "StaleAdmissionError",
+    "LicenseError",
     "BudgetExceeded",
     "CanvasOverflow",
     "CycleDetected",

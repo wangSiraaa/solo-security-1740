@@ -187,11 +187,12 @@ def ops_upper_bound(
 
     for op in ops:
         kind = op["op"]
-        if kind == "block":
+        if kind in {"block", "erase"}:
             w, h = op["w"], op["h"]
             area = w * h
             op_bound = Bound(
-                # One dispatch + one unit per painted cell.
+                # One dispatch + one unit per touched cell.  White cells also do
+                # work, even when they remove an already empty stage cell.
                 work=1 + area,
                 cell_writes=area,
                 ref_depth=0,

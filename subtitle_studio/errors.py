@@ -59,3 +59,7 @@ class CycleDetected(GlyphRenderError):
 
 class LayoutOverflow(StudioError):
     """The locked profile has no feasible canvas area for the text."""
+
+
+class LicenseError(StudioError):
+    """A publication cannot be signed because its ink rights are not available."""

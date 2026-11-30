@@ -12,6 +12,7 @@ from .engine import BUILTIN_FALLBACK_ID, BUILTIN_FALLBACK_OPS, execute_declarati
 from .errors import StaleAdmissionError, StudioError
 from .package import Package, load_package_file, parse_package_data
 from .profiles import ClassicPolicy, ImportLimits, LayoutProfile, MachinePolicy
+from .rights import Contract, contract_from_dict, evaluate_page_rights
 
 
 class FontStudio:
@@ -32,13 +33,19 @@ class FontStudio:
         self._loaded: dict[str, Package] = {}
         self._admissions: dict[str, dict[str, Any]] = {}
         self._locks: dict[str, dict[str, Any]] = {}
+        self._contracts: dict[tuple[str, str, str], Contract] = {}
+        self._used_pages: dict[tuple[str, str, str], int] = {}
+        self._proofs: dict[str, dict[str, Any]] = {}
         self._index: dict[str, dict[str, str]] = {}
 
         if self.store_dir is not None:
             (self.store_dir / "packages").mkdir(parents=True, exist_ok=True)
             (self.store_dir / "admissions").mkdir(parents=True, exist_ok=True)
             (self.store_dir / "locks").mkdir(parents=True, exist_ok=True)
+            (self.store_dir / "contracts").mkdir(parents=True, exist_ok=True)
+            (self.store_dir / "proofs").mkdir(parents=True, exist_ok=True)
             self._load_index()
+            self._load_rights()
 
     # ---------- storage helpers ----------
 
@@ -57,6 +64,43 @@ class FontStudio:
         tmp = self._index_path().with_suffix(".json.tmp")
         tmp.write_text(json.dumps(self._index, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
         tmp.replace(self._index_path())
+
+    def _load_rights(self) -> None:
+        assert self.store_dir is not None
+        contracts_dir = self.store_dir / "contracts"
+        for path in contracts_dir.glob("*.json"):
+            if path.name == "usage.json":
+                continue
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            contract = contract_from_dict(raw)
+            self._contracts[(contract.artist_id, contract.publication_id, contract.region)] = contract
+        usage_path = contracts_dir / "usage.json"
+        if usage_path.exists():
+            raw_usage = json.loads(usage_path.read_text(encoding="utf-8"))
+            self._used_pages = {tuple(item["key"]): item["used"] for item in raw_usage}
+        proofs_dir = self.store_dir / "proofs"
+        for path in proofs_dir.glob("*.json"):
+            proof = json.loads(path.read_text(encoding="utf-8"))
+            self._proofs[proof["proof_id"]] = proof
+
+    def _save_contract(self, contract: Contract) -> None:
+        if self.store_dir is None:
+            return
+        path = self.store_dir / "contracts" / f"{contract.contract_id}.json"
+        path.write_text(json.dumps(contract.to_dict(), ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+    def _save_usage(self) -> None:
+        if self.store_dir is None:
+            return
+        path = self.store_dir / "contracts" / "usage.json"
+        raw = [{"key": list(key), "used": used} for key, used in sorted(self._used_pages.items())]
+        path.write_text(json.dumps(raw, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+    def _save_proof(self, proof: dict[str, Any]) -> None:
+        if self.store_dir is None:
+            return
+        path = self.store_dir / "proofs" / f"{proof['proof_id']}.json"
+        path.write_text(json.dumps(proof, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
 
     # ---------- import / admission ----------
 
@@ -159,6 +203,9 @@ class FontStudio:
             "classic_glyph_count": len(report.classic_glyphs),
             "glyph_count": len(package.glyphs),
             "primitive_count": len(package.primitives),
+            "artist_count": len(package.artists),
+            "layer_count": len(package.layers),
+            "fallback_rights": list(package.fallback_rights),
             "rejected": report.rejected,
             "cyclic_primitives": report.cyclic_primitives,
             "fallback_char": package.fallback_char,
@@ -372,12 +419,14 @@ class FontStudio:
 
         lock = engine.lock(profile, lock_id)
 
-        existing: dict[str, Any] | None = self._locks.get(lock_id)
+        existing: dict[str, Any] | None = None
         lock_path: Path | None = None
-        if existing is None and self.store_dir is not None:
+        if self.store_dir is not None:
             lock_path = self.store_dir / "locks" / f"{lock_id}.json"
             if lock_path.exists():
                 existing = json.loads(lock_path.read_text(encoding="utf-8"))
+        if existing is None:
+            existing = self._locks.get(lock_id)
 
         if existing is not None:
             if canonical_hash(existing) != canonical_hash(lock):
@@ -391,6 +440,236 @@ class FontStudio:
                 lock_path = self.store_dir / "locks" / f"{lock_id}.json"
             lock_path.write_text(json.dumps(lock, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
         return lock
+
+    # ---------- contracts, signed page proofs, and artist accounts ----------
+
+    def register_contract(
+        self,
+        artist_id: str,
+        publication_id: str,
+        region: str,
+        page_quota: int,
+        *,
+        contract_id: str | None = None,
+        signed_by: str | None = None,
+        active: bool = True,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(page_quota, int) or isinstance(page_quota, bool) or page_quota < 0:
+            raise ValueError("page_quota must be a non-negative integer")
+        cid = contract_id or "contract_" + canonical_hash(
+            {
+                "artist_id": artist_id,
+                "publication_id": publication_id,
+                "region": region,
+                "page_quota": page_quota,
+                "signed_by": signed_by,
+                "metadata": metadata or {},
+            }
+        )[:20]
+        contract = Contract(
+            contract_id=cid,
+            artist_id=artist_id,
+            publication_id=publication_id,
+            region=region,
+            page_quota=page_quota,
+            active=active,
+            signed_by=signed_by,
+            metadata=metadata or {},
+        )
+        self._contracts[(artist_id, publication_id, region)] = contract
+        self._save_contract(contract)
+        return contract.to_dict()
+
+    def revoke_license(self, artist_id: str, publication_id: str, region: str) -> dict[str, Any]:
+        key = (artist_id, publication_id, region)
+        old = self._contracts.get(key)
+        if old is None:
+            raise StudioError(f"no contract for artist={artist_id!r}, publication={publication_id!r}, region={region!r}")
+        revoked = Contract(
+            contract_id=old.contract_id,
+            artist_id=old.artist_id,
+            publication_id=old.publication_id,
+            region=old.region,
+            page_quota=old.page_quota,
+            active=False,
+            signed_by=old.signed_by,
+            metadata=old.metadata,
+        )
+        self._contracts[key] = revoked
+        self._save_contract(revoked)
+        return revoked.to_dict()
+
+    def list_contracts(self) -> list[dict[str, Any]]:
+        return [contract.to_dict() for contract in sorted(self._contracts.values(), key=lambda c: c.contract_id)]
+
+    list_licenses = list_contracts
+    register_license = register_contract
+
+    def check_page_rights(
+        self,
+        lock_id_or_path: str,
+        *,
+        publication_id: str,
+        region: str,
+    ) -> dict[str, Any]:
+        lock = self.get_lock(lock_id_or_path)
+        return evaluate_page_rights(
+            lock,
+            self._contracts,
+            publication_id=publication_id,
+            region=region,
+            used_pages=self._used_pages,
+        )
+
+    check_rights = check_page_rights
+
+    def sign_page_proof(
+        self,
+        lock_id_or_path: str,
+        *,
+        publication_id: str,
+        region: str,
+        proof_id: str | None = None,
+    ) -> dict[str, Any]:
+        lock = self.get_lock(lock_id_or_path)
+        existing_proof = next(
+            (
+                existing
+                for existing in self._proofs.values()
+                if existing.get("lock_id") == lock["lock_id"]
+                and existing.get("publication_id") == publication_id
+                and existing.get("region") == region
+                and existing.get("status") == "signed"
+            ),
+            None,
+        )
+        # Re-signing the same plate does not consume another page from the
+        # contract; current license validity is still checked below.
+        prospective_usage = dict(self._used_pages)
+        if existing_proof is not None:
+            for artist in lock["rights_holders"]:
+                key = (artist, publication_id, region)
+                prospective_usage[key] = max(0, prospective_usage.get(key, 0) - 1)
+        check = evaluate_page_rights(
+            lock,
+            self._contracts,
+            publication_id=publication_id,
+            region=region,
+            used_pages=prospective_usage,
+        )
+        if not check["allowed"]:
+            return {
+                "status": "withheld",
+                "proof_id": None,
+                "rights_check": check,
+            }
+        if existing_proof is not None:
+            return existing_proof
+
+        pid = proof_id or "proof_" + canonical_hash(
+            {
+                "lock_id": lock["lock_id"],
+                "publication_id": publication_id,
+                "region": region,
+                "package_hash": lock["package_hash"],
+                "cell_claims": lock.get("cell_claims", []),
+            }
+        )[:20]
+        for artist in check["artists"]:
+            key = (artist["artist_id"], publication_id, region)
+            self._used_pages[key] = self._used_pages.get(key, 0) + 1
+        self._save_usage()
+
+        proof = {
+            "proof_id": pid,
+            "status": "signed",
+            "lock_id": lock["lock_id"],
+            "package_id": lock["package_id"],
+            "package_hash": lock["package_hash"],
+            "publication_id": publication_id,
+            "region": region,
+            "rights_holders": lock["rights_holders"],
+            "artist_usage": lock["artist_usage"],
+            "cell_claims": lock["cell_claims"],
+            "canvas_filled_cells": lock["canvas"]["filled_cells"],
+            "signature": canonical_hash(
+                {
+                    "proof_id": pid,
+                    "lock_id": lock["lock_id"],
+                    "publication_id": publication_id,
+                    "region": region,
+                    "rights_holders": lock["rights_holders"],
+                }
+            ),
+        }
+        self._proofs[pid] = proof
+        self._save_proof(proof)
+        return proof
+
+    sign_proof = sign_page_proof
+    issue_signed_proof = sign_page_proof
+
+    def get_signed_proof(self, proof_id: str) -> dict[str, Any]:
+        if proof_id in self._proofs:
+            return self._proofs[proof_id]
+        if self.store_dir is not None:
+            path = self.store_dir / "proofs" / f"{proof_id}.json"
+            if path.exists():
+                proof = json.loads(path.read_text(encoding="utf-8"))
+                self._proofs[proof_id] = proof
+                return proof
+        raise StudioError(f"unknown signed proof {proof_id!r}")
+
+    def artist_account(self, artist_id: str) -> dict[str, Any]:
+        """Return only this artist's plate-use count and fractional share."""
+
+        proofs = [
+            proof
+            for proof in self._proofs.values()
+            if proof.get("status") == "signed" and artist_id in proof.get("rights_holders", [])
+        ]
+        plate_uses = len(proofs)
+        total_ink = 0
+        weighted_share = 0.0
+        for proof in proofs:
+            usage = proof.get("artist_usage", {}).get(artist_id)
+            if usage is None:
+                continue
+            total_ink += usage["ink_cells"]
+            weighted_share += usage["share"]
+        return {
+            "artist_id": artist_id,
+            "signed_page_count": plate_uses,
+            "plate_uses": plate_uses,
+            "attributed_ink_cells": total_ink,
+            "total_share": weighted_share,
+            "proof_ids": [proof["proof_id"] for proof in sorted(proofs, key=lambda item: item["proof_id"])],
+            "remaining_quotas": [
+                {
+                    "artist_id": artist_id,
+                    "contract_id": contract.contract_id,
+                    "publication_id": contract.publication_id,
+                    "region": contract.region,
+                    "active": contract.active,
+                    "page_quota": contract.page_quota,
+                    "used_pages": self._used_pages.get(
+                        (artist_id, contract.publication_id, contract.region), 0
+                    ),
+                    "remaining_pages": max(
+                        0,
+                        contract.page_quota
+                        - self._used_pages.get((artist_id, contract.publication_id, contract.region), 0),
+                    ),
+                }
+                for contract in sorted(
+                    (c for c in self._contracts.values() if c.artist_id == artist_id),
+                    key=lambda c: (c.publication_id, c.region),
+                )
+            ],
+        }
+
+    artist_ledger = artist_account
 
     # Vocabulary alias for acceptance code that says "lock typesetting".
     lock_typesetting = lock_layout
